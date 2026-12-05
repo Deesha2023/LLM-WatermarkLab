@@ -4,13 +4,20 @@ backend.py
 Language-model backends. The watermark code only talks to the small interface
 defined by `LMBackend`, so it works unchanged with:
 
-  * HFBackend  - a real Hugging Face causal LM (default: distilgpt2)
+  * HFBackend  - ANY Hugging Face causal LM (GPT-2, Qwen, Llama, Mistral, ...), loaded with
+                 `transformers`. Picks device / precision automatically.
   * ToyBackend - an offline word-level n-gram LM trained on a built-in corpus.
                  It exists so the project (and its test-suite) run with no
                  internet, no GPU and no model download. Its absolute numbers
                  are NOT representative of a real LLM.
 
-`get_backend()` returns a process-wide singleton chosen by config.BACKEND.
+Pick a model in one line:
+
+    from watermarklab.backend import load_backend
+    load_backend("gpt2")                 # any Hugging Face id or local folder
+    load_backend(kind="toy")             # the offline toy model
+
+`get_backend()` returns the process-wide backend (loading it on first use, per config.BACKEND).
 """
 
 import math
@@ -43,6 +50,20 @@ class LMBackend(ABC):
     is_fallback = False
     vocab_size = 0
     eos_id: Optional[int] = None
+
+    @property
+    def stop_ids(self) -> set:
+        """Token ids that end generation."""
+        return {self.eos_id} if self.eos_id is not None else set()
+
+    def encode_prompt(self, prompt: str) -> List[int]:
+        """Token ids of a PROMPT (HF backends may add BOS / a chat template). Detection uses encode()."""
+        return self.encode(prompt)
+
+    def describe(self) -> Dict:
+        """Small summary shown in the dashboard and `check_setup.py`."""
+        return {"model": self.name, "vocab_size": self.vocab_size, "device": "cpu",
+                "kind": type(self).__name__, "fallback": self.is_fallback}
 
     @abstractmethod
     def encode(self, text: str) -> List[int]: ...
@@ -181,48 +202,157 @@ def hash_str(s: str) -> int:
 # ---------------------------------------------------------------------------
 # Hugging Face backend
 # ---------------------------------------------------------------------------
+_MARKERS = ("\u0120", "\u2581")          # "G with dot" (GPT-2/Qwen byte-BPE) and "lower block" (SentencePiece)
+
+
+def _version_tuple(v: str):
+    out = []
+    for part in v.split(".")[:2]:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        out.append(int(digits) if digits else 0)
+    return tuple(out)
+
+
 class HFBackend(LMBackend):
-    def __init__(self, model_name: str = None):
+    """
+    Wraps any `transformers` causal LM. What it takes care of for you:
+
+      * device + precision      : cuda > mps > cpu; float16 on GPU (config.HF_DEVICE / HF_DTYPE)
+      * token strings           : correct for GPT-2, Qwen (byte-level BPE) and Llama (SentencePiece)
+                                  tokenizers, so the semantic-anchor watermark can read whole words
+      * instruct / chat models  : prompt wrapped in the model's chat template (config.HF_USE_CHAT_TEMPLATE)
+      * stop tokens             : every end-of-sequence id the model declares
+      * padded vocab rows       : logits of ids the tokenizer does not know are masked out
+      * speed                   : key/value cache while generating, one forward pass for entropies
+    """
+
+    def __init__(self, model_name: Optional[str] = None, device: Optional[str] = None,
+                 dtype: Optional[str] = None, use_chat_template=None):
         import torch
+        import transformers
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self._torch = torch
         self.model_name = model_name or config.BASE_MODEL_NAME
         self.name = self.model_name
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self.model = AutoModelForCausalLM.from_pretrained(self.model_name)
+        local = bool(config.HF_LOCAL_FILES_ONLY)
+
+        self.device = self._pick_device(device or config.HF_DEVICE)
+        torch_dtype = self._pick_dtype(dtype or config.HF_DTYPE)
+
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=local)
+        kw = {"low_cpu_mem_usage": True, "local_files_only": local}
+        # `torch_dtype` was renamed `dtype` in transformers 4.56
+        kw["dtype" if _version_tuple(transformers.__version__) >= (4, 56) else "torch_dtype"] = torch_dtype
+        self.model = AutoModelForCausalLM.from_pretrained(self.model_name, **kw)
         self.model.eval()
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model.to(self.device)
-        self.vocab_size = self.model.config.vocab_size
-        self.eos_id = self.tokenizer.eos_token_id
-        self._tok_strings: Optional[List[str]] = None
-        self._past = None
-        self._past_ids: List[int] = []
+
+        tok = self.tokenizer
+        self.vocab_size = int(self.model.get_output_embeddings().weight.shape[0])
+        self._n_tokens = len(tok)                          # ids >= this are padding rows of the output layer
+        self.eos_id = tok.eos_token_id
+        self.start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+        self._stops = self._collect_stop_ids()
+        self._special_mask = self._build_special_mask()
         cfg = self.model.config
         self._max_len = int(getattr(cfg, "n_positions", None)
                             or getattr(cfg, "max_position_embeddings", None) or 1024) - 1
+        self._chat = self._decide_chat(use_chat_template if use_chat_template is not None
+                                       else config.HF_USE_CHAT_TEMPLATE)
+        self._tok_strings: Optional[List[str]] = None
+        self._past = None
+        self._past_ids: List[int] = []
 
+    # ---- setup helpers -----------------------------------------------------
+    def _pick_device(self, want: str) -> str:
+        torch = self._torch
+        if want != "auto":
+            return want
+        if torch.cuda.is_available():
+            return "cuda"
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+        return "cpu"
+
+    def _pick_dtype(self, want: str):
+        torch = self._torch
+        if want == "auto":
+            return torch.float16 if self.device == "cuda" else torch.float32
+        return getattr(torch, want)
+
+    def _collect_stop_ids(self) -> set:
+        ids = set()
+        if self.tokenizer.eos_token_id is not None:
+            ids.add(int(self.tokenizer.eos_token_id))
+        gen = getattr(self.model, "generation_config", None)
+        eos = getattr(gen, "eos_token_id", None)
+        for e in ([eos] if isinstance(eos, int) else (eos or [])):
+            ids.add(int(e))
+        return ids
+
+    def _build_special_mask(self) -> np.ndarray:
+        """True for ids that must never be sampled: padding rows and special tokens (except stop ids)."""
+        mask = np.zeros(self.vocab_size, dtype=bool)
+        mask[self._n_tokens:] = True
+        for i in self.tokenizer.all_special_ids:
+            if i is not None and i < self.vocab_size and i not in self._stops:
+                mask[i] = True
+        return mask
+
+    def _decide_chat(self, setting) -> bool:
+        has_template = bool(getattr(self.tokenizer, "chat_template", None))
+        if setting == "auto":
+            n = self.model_name.lower()
+            return has_template and any(k in n for k in ("instruct", "chat", "-it"))
+        return bool(setting) and has_template
+
+    @property
+    def stop_ids(self) -> set:
+        return self._stops
+
+    def describe(self) -> Dict:
+        return {"model": self.model_name, "vocab_size": self.vocab_size, "device": self.device,
+                "kind": "HFBackend", "fallback": False, "chat_template": self._chat,
+                "parameters_m": round(sum(p.numel() for p in self.model.parameters()) / 1e6, 1)}
+
+    # ---- tokenisation ------------------------------------------------------
     def encode(self, text: str) -> List[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
 
+    def encode_prompt(self, prompt: str) -> List[int]:
+        tok = self.tokenizer
+        if self._chat:
+            text = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                           add_generation_prompt=True)
+            return tok.encode(text, add_special_tokens=False)
+        ids = tok.encode(prompt, add_special_tokens=False)
+        if tok.bos_token_id is not None:                   # Llama-style models expect a leading BOS
+            ids = [tok.bos_token_id] + ids
+        return ids
+
     def decode(self, ids: List[int]) -> str:
-        return self.tokenizer.decode(ids, skip_special_tokens=True).strip()
+        return self.tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False).strip()
 
     def token_str(self, tid: int) -> str:
         if self._tok_strings is None:
-            raw = self.tokenizer.convert_ids_to_tokens(list(range(self.tokenizer.vocab_size)))
-            self._tok_strings = [
-                (t or "").replace("Ġ", " ").replace("▁", " ").replace("Ċ", "\n")
-                for t in raw
-            ]
-        if tid < len(self._tok_strings):
-            return self._tok_strings[tid]
-        return ""
+            n = self._n_tokens
+            raw = self.tokenizer.convert_ids_to_tokens(list(range(n)))
+            dec = self.tokenizer.batch_decode([[i] for i in range(n)], clean_up_tokenization_spaces=False)
+            out = []
+            for r, d in zip(raw, dec):
+                # a leading space marks "this token starts a new word" (needed by the anchor watermark)
+                if r and r[0] in _MARKERS and not d.startswith(" "):
+                    d = " " + d
+                out.append(d)
+            self._tok_strings = out
+        return self._tok_strings[tid] if 0 <= tid < len(self._tok_strings) else ""
 
+    # ---- model -------------------------------------------------------------
     def next_logits(self, ids: List[int]) -> np.ndarray:
         torch = self._torch
-        ids = (list(ids) or [self.eos_id])[-self._max_len:]      # stay inside the context window
+        ids = (list(ids) or [self.start_id])[-self._max_len:]      # stay inside the context window
         with torch.no_grad():
             # reuse the key/value cache when `ids` extends the previous call by one token
             if self._past is not None and len(ids) == len(self._past_ids) + 1 and ids[:-1] == self._past_ids:
@@ -233,7 +363,9 @@ class HFBackend(LMBackend):
                 out = self.model(inp, use_cache=True)
             self._past = out.past_key_values
             self._past_ids = ids
-        return out.logits[0, -1].float().cpu().numpy()[: self.vocab_size]
+        logits = out.logits[0, -1].float().cpu().numpy()[: self.vocab_size].copy()
+        logits[self._special_mask] = -1e9
+        return logits
 
     def entropies(self, ids: List[int], prefix: Optional[List[int]] = None) -> np.ndarray:
         """Entropy of the next-token distribution at every position, in ONE forward pass."""
@@ -242,9 +374,10 @@ class HFBackend(LMBackend):
             return np.array([])
         n = len(ids)
         tail = list(ids)[-self._max_len:]                          # long texts: score the last window
-        inp = torch.tensor([[self.eos_id] + tail[:-1]], device=self.device)
+        inp = torch.tensor([[self.start_id] + tail[:-1]], device=self.device)
         with torch.no_grad():
             logits = self.model(inp).logits[0].float()
+        logits[:, torch.from_numpy(self._special_mask).to(logits.device)] = -1e9
         probs = torch.softmax(logits, dim=-1)
         ent = (-(probs * torch.log(probs.clamp_min(1e-12))).sum(-1)).cpu().numpy()
         if n > len(tail):                                          # earlier tokens: use the mean entropy
@@ -253,7 +386,7 @@ class HFBackend(LMBackend):
 
     def perplexity(self, text: str) -> float:
         torch = self._torch
-        ids = ([self.eos_id] + self.encode(text))[: self._max_len]
+        ids = ([self.start_id] + self.encode(text))[: self._max_len]
         if len(ids) < 3:
             return float("nan")
         inp = torch.tensor([ids], device=self.device)
@@ -263,29 +396,40 @@ class HFBackend(LMBackend):
 
 
 # ---------------------------------------------------------------------------
-# Singleton access
+# Choosing / loading a backend
 # ---------------------------------------------------------------------------
 _BACKEND: Optional[LMBackend] = None
 
 
-def get_backend() -> LMBackend:
+def load_backend(model: Optional[str] = None, kind: Optional[str] = None, **hf_options) -> LMBackend:
+    """
+    Load a language model and make it the active one. This is the single entry point the
+    demo, the dashboard and your own scripts use.
+
+        load_backend("gpt2")                      # Hugging Face id (downloaded once, then cached)
+        load_backend("models/tiny-gpt2")          # a local folder
+        load_backend(kind="toy")                  # offline toy model
+        load_backend("Qwen/Qwen2.5-0.5B-Instruct", device="cpu", dtype="float32")
+
+    kind: "hf", "toy" or "auto" (default: config.BACKEND). With "auto", a failed Hugging Face
+    load falls back to the toy model with a warning instead of crashing.
+    """
     global _BACKEND
-    if _BACKEND is not None:
-        return _BACKEND
-    mode = config.BACKEND
-    if mode == "toy":
+    kind = kind or config.BACKEND
+    if model:
+        config.BASE_MODEL_NAME = model
+    if kind == "toy":
         _BACKEND = ToyBackend()
-    elif mode == "hf":
-        _BACKEND = HFBackend()
+    elif kind == "hf":
+        _BACKEND = HFBackend(config.BASE_MODEL_NAME, **hf_options)
     else:
         try:
-            _BACKEND = HFBackend()
+            _BACKEND = HFBackend(config.BASE_MODEL_NAME, **hf_options)
         except Exception as exc:     # no torch / no internet / model missing
             warnings.warn(
                 f"Could not load Hugging Face model '{config.BASE_MODEL_NAME}' ({exc!r}). "
                 "Falling back to the OFFLINE TOY language model; results are for "
-                "testing only. Install torch+transformers and connect to the "
-                "internet once to use the real model.",
+                "testing only. Run `python check_setup.py` to see what is missing.",
                 RuntimeWarning,
             )
             _BACKEND = ToyBackend()
@@ -293,7 +437,12 @@ def get_backend() -> LMBackend:
     return _BACKEND
 
 
+def get_backend() -> LMBackend:
+    """The active backend; loaded on first use according to config.BACKEND / config.BASE_MODEL_NAME."""
+    return _BACKEND if _BACKEND is not None else load_backend()
+
+
 def set_backend(backend: Optional[LMBackend]) -> None:
-    """Force a specific backend (used by tests)."""
+    """Force a specific backend object (used by tests)."""
     global _BACKEND
     _BACKEND = backend

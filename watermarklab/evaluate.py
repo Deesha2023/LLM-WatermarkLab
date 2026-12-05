@@ -176,3 +176,40 @@ def tradeoff_table(df: pd.DataFrame, quality: Optional[pd.DataFrame] = None) -> 
         q = quality.set_index("method")
         out["perplexity_vs_plain"] = q["perplexity_vs_plain"]
     return out.reset_index()
+
+
+# ---------------------------------------------------------------------------
+# Feature: compare the anchor analyzers (rules vs spaCy vs embeddings)
+# ---------------------------------------------------------------------------
+def compare_anchor_analyzers(analyzers: Optional[List[str]] = None,
+                             attacks: Optional[List[str]] = None,
+                             prompts: Optional[List[str]] = None,
+                             n_samples: int = 4, max_new_tokens: int = 140,
+                             base_method: str = "anchor") -> pd.DataFrame:
+    """
+    Same prompts, same seeds, same attacks - only the anchor analyzer changes.
+    Reports, per (analyzer, attack): detection rate, mean z-score, mean number of anchor words scored
+    and mean text quality. Higher z / detection under attack = better synonym handling.
+    """
+    from .semantic import available_analyzers
+    analyzers = analyzers or [n for n, (ok, _) in available_analyzers().items() if ok]
+    attacks = attacks or ["No attack", "Synonym Replacement", "Paraphrasing", "LLM Rewriting"]
+    prompts = prompts or load_prompts()[:6]
+    rows = []
+    for name in analyzers:
+        spec = METHODS[base_method].with_(analyzer=name)
+        for pi, prompt in enumerate(prompts):
+            for s in range(n_samples):
+                text = generate_watermarked(prompt, spec, max_new_tokens, seed=5000 + 31 * pi + s).text
+                for atk in attacks:
+                    attacked = text if atk == "No attack" else ATTACKS[atk](text)
+                    d = detect_method(attacked, spec)
+                    rows.append({"analyzer": name, "attack": atk, "detected": bool(d["is_watermarked"]),
+                                 "z_score": d["z_score"], "anchors_scored": d.get("anchors_scored", 0),
+                                 "text_quality": text_quality_score(text, attacked)})
+    df = pd.DataFrame(rows)
+    out = (df.groupby(["analyzer", "attack"], sort=False)
+             .agg(detection_rate=("detected", "mean"), mean_z=("z_score", "mean"),
+                  anchors_scored=("anchors_scored", "mean"), text_quality=("text_quality", "mean"))
+             .reset_index())
+    return out

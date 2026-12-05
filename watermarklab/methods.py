@@ -13,7 +13,7 @@ a MethodSpec; generator, detector, benchmark and dashboard are all driven by it.
 """
 
 from dataclasses import dataclass, replace
-from typing import Dict
+from typing import Dict, Optional
 
 from . import config
 
@@ -32,6 +32,7 @@ class MethodSpec:
     anchor_delta: float = config.ANCHOR_LAYER_DELTA
     anchor_gamma: float = config.ANCHOR_LAYER_GAMMA
     description: str = ""
+    analyzer: Optional[str] = None     # anchor analyzer: "rules" | "spacy" | "embeddings" (None = config default)
 
     @property
     def context_window(self) -> int:

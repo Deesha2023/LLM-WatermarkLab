@@ -28,18 +28,17 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import config, lexicon
+from . import config
 from .backend import LMBackend, entropy_nats, get_backend, softmax
 from .ecc import ErrorCorrectingCode
 from .hashing import (combine, key_to_int, splitmix64, string_to_key, unit_interval,
                       unit_interval_scalar)
 from .methods import MethodSpec
+from .semantic import Analyzer, get_analyzer
 
 _SENTINEL = 0x5EEDFACE
 _SLOT_SALT = 0xECC0DE
 _ANCHOR_LAYER_SALT = 0xA11C40
-
-_VOCAB_CACHE: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
 
 
 class WatermarkScheme:
@@ -51,7 +50,8 @@ class WatermarkScheme:
         self.code: Optional[ErrorCorrectingCode] = None
         if spec.ecc:
             self.code = ErrorCorrectingCode(config.ECC_PAYLOAD_BITS, config.ECC_CRC_BITS)
-        self._info_cache: Dict[int, Tuple[int, bool]] = {}
+        self.analyzer: Analyzer = get_analyzer(spec.analyzer)      # decides anchors + synonym clusters
+        self._extra_info: Dict[int, Tuple[int, bool]] = {}
         self._score_keys: Optional[np.ndarray] = None
         self._anchor_mask: Optional[np.ndarray] = None
 
@@ -66,16 +66,11 @@ class WatermarkScheme:
             if self.spec.seed_mode == "window":
                 self._score_keys = self.backend.token_keys()
             else:
-                ck = (id(self.backend), self.backend.vocab_size)
-                if ck not in _VOCAB_CACHE:
-                    strings = self.backend.vocab_strings()
-                    keys = np.empty(len(strings), dtype=np.uint64)
-                    anchors = np.zeros(len(strings), dtype=bool)
-                    for i, s in enumerate(strings):
-                        k, a = self._info_from_string(s)
-                        keys[i], anchors[i] = k, a
-                    _VOCAB_CACHE[ck] = (keys, anchors)
-                self._score_keys, self._anchor_mask = _VOCAB_CACHE[ck]
+                # cached ON the backend object, so switching models can never reuse stale keys
+                cache = self.backend.__dict__.setdefault("_vocab_info_cache", {})
+                if self.analyzer.name not in cache:
+                    cache[self.analyzer.name] = self.analyzer.vocab_info(self.backend.vocab_strings())
+                self._score_keys, self._anchor_mask = cache[self.analyzer.name]
         return self._score_keys
 
     def vocab_anchor_mask(self) -> np.ndarray:
@@ -97,26 +92,17 @@ class WatermarkScheme:
     def anchor_layer_u(self, skey: int) -> float:
         return unit_interval_scalar(self.anchor_layer_key, skey)
 
-    @staticmethod
-    def _info_from_string(s: str) -> Tuple[int, bool]:
-        """(canonical score key, is_anchor) of a token's surface string."""
-        label = lexicon.canonical_label(s)
-        word_start = s.startswith(" ") or not s[:1].isalpha()
-        anchor = word_start and lexicon.is_anchor(s, config.ANCHOR_MIN_LEN)
-        if not label:
-            label = "#" + s.strip()          # punctuation / odd tokens keep their own identity
-        elif not word_start:
-            label = "##" + label             # mid-word fragments are not merged with whole words
-        return string_to_key(label), anchor
-
     def token_info(self, tid: int) -> Tuple[int, bool]:
         """(score key, is_anchor) of one token id, as seen by the detector."""
         if self.spec.seed_mode == "window":
             return self.backend.key_of(tid), False
-        hit = self._info_cache.get(tid)
+        keys = self.vocab_score_keys()
+        if 0 <= tid < len(keys):
+            return int(keys[tid]), bool(self._anchor_mask[tid])
+        hit = self._extra_info.get(tid)             # ids outside the vocabulary (offline toy model only)
         if hit is None:
-            hit = self._info_from_string(self.backend.token_str(tid))
-            self._info_cache[tid] = hit
+            label, anchor = self.analyzer.shape(self.backend.token_str(tid))
+            hit = self._extra_info[tid] = (string_to_key(label), anchor)
         return hit
 
     # --------------------------------------------------------- context keys

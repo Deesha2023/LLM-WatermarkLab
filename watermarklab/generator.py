@@ -64,7 +64,7 @@ def generate_watermarked(prompt: str, method="basic", max_new_tokens: int = None
         payload = config.ECC_DEFAULT_PAYLOAD if payload is None else payload
         codeword = scheme.code.encode(payload)
 
-    prompt_ids = backend.encode(prompt)
+    prompt_ids = backend.encode_prompt(prompt)
     gen: List[int] = []
     anchors: List[int] = []
     hits = total = 0
@@ -85,7 +85,7 @@ def generate_watermarked(prompt: str, method="basic", max_new_tokens: int = None
             bias = bias + spec.anchor_delta * ratio * scheme.anchor_layer_mask().astype(np.float64)
 
         tid = _sample(logits, rng, config.TEMPERATURE, config.TOP_K, bias)
-        if tid == backend.eos_id:
+        if tid in backend.stop_ids:
             break
         in_target = bool(target[tid])
         hits += in_target
@@ -109,12 +109,12 @@ def generate_plain(prompt: str, max_new_tokens: int = None, seed: Optional[int] 
     """Un-watermarked sampling from the same model (control / baseline)."""
     backend = get_backend()
     rng = np.random.default_rng(config.SEED + 1 if seed is None else seed)
-    prompt_ids = backend.encode(prompt)
+    prompt_ids = backend.encode_prompt(prompt)
     gen: List[int] = []
     for _ in range(max_new_tokens or config.MAX_NEW_TOKENS):
         logits = backend.next_logits(prompt_ids + gen)
         tid = _sample(logits, rng, config.TEMPERATURE, config.TOP_K, None)
-        if tid == backend.eos_id:
+        if tid in backend.stop_ids:
             break
         gen.append(tid)
     return backend.decode(gen)

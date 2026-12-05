@@ -7,6 +7,10 @@ command line, no dashboard needed:
     python run_demo.py            # full run
     python run_demo.py --quick    # smaller benchmark (a few minutes on CPU)
 
+    python run_demo.py --model gpt2                 # use any Hugging Face model (id or local folder)
+    python run_demo.py --analyzer spacy             # smarter semantic-anchor detection
+    python run_demo.py --model gpt2 --analyzer spacy --quick
+
 What it does, step by step:
   1. Loads the language model (falls back to the offline toy LM if it can't).
   2. Generates a watermarked text (basic method) and detects it.
@@ -40,16 +44,29 @@ def main():
     ap.add_argument("--quick", action="store_true", help="smaller benchmark (4 prompts, 1 sample each)")
     ap.add_argument("--real-attacks", action="store_true",
                     help="use real NLP-model attacks (T5 / MarianMT / flan-t5; ~600 MB extra downloads)")
+    ap.add_argument("--model", help="Hugging Face model id or local folder (default: distilgpt2), "
+                                    "or 'toy' for the offline toy model")
+    ap.add_argument("--analyzer", choices=["rules", "spacy", "embeddings"],
+                    help="how semantic anchors / synonyms are detected (default: rules)")
     args = ap.parse_args()
+
+    from watermarklab import config
+    if args.analyzer:
+        config.ANCHOR_ANALYZER = args.analyzer
 
     start = time.time()
     os.makedirs("results", exist_ok=True)
 
     section("STEP 1: Loading the language model (first run may download ~330 MB)")
-    from watermarklab.backend import get_backend
-    backend = get_backend()
-    print(f"Backend: {backend.name}" + ("   <-- OFFLINE TOY FALLBACK (results are for testing only)"
-                                         if backend.is_fallback else ""))
+    from watermarklab.backend import load_backend
+    if args.model == "toy":
+        backend = load_backend(kind="toy")
+    else:
+        backend = load_backend(args.model)             # None -> config.BASE_MODEL_NAME
+    info = backend.describe()
+    print(f"Backend: {info['model']}  ({info['kind']}, device: {info['device']})" +
+          ("   <-- OFFLINE TOY FALLBACK (results are for testing only)" if backend.is_fallback else ""))
+    print(f"Semantic-anchor analyzer: {config.ANCHOR_ANALYZER}")
 
     from watermarklab.generator import (generate_basic_watermarked, generate_plain,
                                         generate_watermarked)

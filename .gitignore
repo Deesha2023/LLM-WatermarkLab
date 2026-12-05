@@ -17,3 +17,14 @@ results/*.joblib
 # OS
 .DS_Store
 Thumbs.db
+models/
+
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python environments
+venv*/
+.venv*/

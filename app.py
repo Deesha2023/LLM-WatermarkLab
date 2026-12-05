@@ -248,10 +248,19 @@ def bit_chips(bits: str, ref: str = None):
     return "<div class='wl-bits'>" + "".join(out) + "</div>"
 
 
-@st.cache_resource(show_spinner="Loading language model (first run downloads ~330 MB)...")
+@st.cache_resource(show_spinner="Loading language model (a first-time download can take a minute)...")
+def _load_model(model_id: str, kind: str):
+    from watermarklab.backend import load_backend as _load
+    return _load(model_id, kind=kind)
+
+
 def load_backend():
-    from watermarklab.backend import get_backend
-    return get_backend()
+    """The model chosen in 'Model & detection settings' (default: config.BASE_MODEL_NAME)."""
+    from watermarklab.backend import set_backend
+    model_id, kind = st.session_state.get("wl_active", (config.BASE_MODEL_NAME, config.BACKEND))
+    backend = _load_model(model_id, kind)
+    set_backend(backend)            # the cached model object is shared by every browser session
+    return backend
 
 
 def show_detection(res: dict, key_prefix: str = ""):
@@ -326,6 +335,51 @@ Plant a hidden statistical signal, attack it, and measure what survives.</div>
 </div></div>""")
 
 backend_slot = st.empty()
+
+# ---------------------------------------------------------------------------
+# Settings: which language model, and how semantic anchors are detected
+# ---------------------------------------------------------------------------
+OFFLINE_LABEL = "Offline toy model (no download, testing only)"
+CUSTOM_LABEL = "Custom (Hugging Face id or local folder)..."
+with st.expander("⚙️ Model & detection settings", expanded=False):
+    set_a, set_b = st.columns(2)
+    with set_a:
+        st.markdown("**Language model** (Hugging Face Transformers)")
+        choices = list(config.MODEL_PRESETS) + [CUSTOM_LABEL, OFFLINE_LABEL]
+        choice = st.selectbox("Model", choices, label_visibility="collapsed")
+        custom_id = ""
+        if choice == CUSTOM_LABEL:
+            custom_id = st.text_input("Model id or folder", placeholder="e.g. gpt2, Qwen/Qwen2.5-0.5B-Instruct, models/tiny-gpt2")
+        if st.button("Load this model"):
+            if choice == OFFLINE_LABEL:
+                st.session_state["wl_active"] = ("toy", "toy")
+            else:
+                mid = custom_id.strip() if choice == CUSTOM_LABEL else config.MODEL_PRESETS[choice]
+                st.session_state["wl_active"] = (mid, "hf")
+            try:
+                load_backend()
+                st.success("Model loaded.")
+            except Exception as exc:                       # keep the dashboard usable
+                st.session_state.pop("wl_active", None)
+                st.error(f"Could not load that model: {exc}")
+    with set_b:
+        st.markdown("**Semantic-anchor detection**")
+        from watermarklab.semantic import ANALYZERS, available_analyzers
+        status = available_analyzers()
+        names = list(ANALYZERS)
+        labels = {"rules": "Rules - built-in synonym table (offline)",
+                  "spacy": "spaCy - nouns + lemmas + word vectors",
+                  "embeddings": "Sentence embeddings - sentence-transformers"}
+        pick = st.selectbox("Analyzer", names, index=names.index(config.ANCHOR_ANALYZER)
+                            if config.ANCHOR_ANALYZER in names else 0,
+                            format_func=lambda n: labels.get(n, n), label_visibility="collapsed")
+        ok, note = status.get(pick, (True, ""))
+        if ok:
+            config.ANCHOR_ANALYZER = pick
+            st.caption(note + (" - the first use builds a word dictionary (about 20 s)." if pick != "rules" else ""))
+        else:
+            config.ANCHOR_ANALYZER = "rules"
+            st.warning(f"Not available yet ({note}). Using the built-in rules for now.")
 
 tab1, tab2, tab3, tab4 = st.tabs(["⚡ Generate & Detect", "🛡️ Attack Lab", "📊 Benchmark Results",
                                   "✨ Special Features Lab"])
@@ -684,11 +738,13 @@ H("<div class='wl-footer'>LLM-WatermarkLab · statistical green-list watermarkin
 try:
     from watermarklab import backend as _b
     if _b._BACKEND is not None:
-        if _b._BACKEND.is_fallback or _b._BACKEND.name == "toy-ngram":
+        if _b._BACKEND.is_fallback:
             backend_slot.warning("Running on the OFFLINE TOY language model (no Hugging Face model could be "
                                  "loaded). Everything works, but numbers are for testing only. Install "
                                  "torch + transformers and connect to the internet once to use distilgpt2.")
         else:
-            backend_slot.caption(f"Language model: {_b._BACKEND.name}")
+            info = _b._BACKEND.describe()
+            extra = f" · {info['parameters_m']}M parameters · {info['device']}" if "parameters_m" in info else ""
+            backend_slot.caption(f"Language model: {info['model']}{extra} · anchors: {config.ANCHOR_ANALYZER}")
 except Exception:
     pass
